@@ -14,6 +14,7 @@ use std::thread;
 use tokio::runtime::Builder;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::task;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::error_span;
@@ -184,6 +185,9 @@ pub(crate) fn new() -> Sender<Worker> {
                         }
                     }
                     operations_in_flow.fetch_sub(1, Ordering::Relaxed);
+                    // A task woken by the job waits in this thread's LIFO slot, which no
+                    // other thread can steal, until this loop yields.
+                    task::yield_now().await;
                 }
 
                 debug!("finished");
@@ -192,4 +196,71 @@ pub(crate) fn new() -> Sender<Worker> {
         ));
     });
     tx_worker
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Duration;
+
+    /// A task woken by a finished job (an HTTP handler waiting for its search) must run
+    /// while the worker that woke it runs the next long job. Tokio puts the woken task
+    /// in the LIFO slot of the waking thread, where no other thread can steal it.
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_woken_by_a_job_runs_while_its_worker_runs_the_next_job() {
+        let worker = new();
+        // Each blocking job waits until its gate gets a message or is dropped.
+        let (release_inline, inline) = std_mpsc::channel::<()>();
+        let (_release_offloaded, offloaded) = std_mpsc::channel::<()>();
+        let (_release_next, next) = std_mpsc::channel::<()>();
+        let (tx_inline_started, rx_inline_started) = oneshot::channel();
+        let (tx_offloaded_started, rx_offloaded_started) = oneshot::channel();
+        let (tx_queued, rx_queued) = oneshot::channel();
+        // The first job blocks one runtime thread.
+        worker
+            .spawn_blocking(move || {
+                _ = tx_inline_started.send(());
+                _ = inline.recv();
+            })
+            .await;
+        rx_inline_started.await.unwrap();
+        // With both workers busy the second job runs on the dedicated thread, so the
+        // other runtime thread stays free.
+        worker
+            .spawn_blocking(move || {
+                _ = tx_offloaded_started.send(());
+                _ = offloaded.recv();
+            })
+            .await;
+        rx_offloaded_started.await.unwrap();
+        // A handler queues a search, then a long job of another index queues behind it.
+        let handler = tokio::spawn({
+            let worker = worker.clone();
+            async move {
+                let (tx_answer, rx_answer) = oneshot::channel();
+                worker
+                    .spawn_non_blocking(move || {
+                        _ = tx_answer.send(7);
+                    })
+                    .await;
+                worker
+                    .spawn_blocking(move || {
+                        _ = next.recv();
+                    })
+                    .await;
+                _ = tx_queued.send(());
+                rx_answer.await.unwrap()
+            }
+        });
+        rx_queued.await.unwrap();
+
+        release_inline.send(()).unwrap();
+
+        // The handler gets its answer although its worker now blocks in the next job.
+        assert_eq!(handler.await.unwrap(), 7);
+    }
 }
