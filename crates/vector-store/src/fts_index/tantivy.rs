@@ -4,6 +4,8 @@
  */
 
 use std::ops::Deref;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
@@ -61,11 +63,20 @@ use super::regex::check_regexes;
 pub(crate) struct TantivyIndexFactory {
     worker: async_channel::Sender<Worker>,
     memory: mpsc::Sender<Memory>,
+    index_dir: Option<PathBuf>,
 }
 
 impl TantivyIndexFactory {
-    pub(crate) fn new(worker: async_channel::Sender<Worker>, memory: mpsc::Sender<Memory>) -> Self {
-        Self { worker, memory }
+    pub(crate) fn new(
+        worker: async_channel::Sender<Worker>,
+        memory: mpsc::Sender<Memory>,
+        index_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            worker,
+            memory,
+            index_dir,
+        }
     }
 }
 
@@ -82,6 +93,7 @@ impl FtsIndexFactory for TantivyIndexFactory {
             self.memory.clone(),
             COMMIT_INTERVAL,
             MAX_UNCOMMITTED_THRESHOLD,
+            self.index_dir.clone(),
         )
     }
 }
@@ -89,18 +101,19 @@ impl FtsIndexFactory for TantivyIndexFactory {
 fn new_index(
     analyzer: Analyzer,
     positions: Positions,
+    index_dir: Option<&Path>,
     key: &IndexKey,
     worker: async_channel::Sender<Worker>,
 ) -> anyhow::Result<Index> {
     let tokenizer = analyzer.to_string();
     let schema = build_schema(text_options(&tokenizer, positions));
-    Index::new(
-        schema,
-        &tokenizer,
-        build_token_pipeline(analyzer)?,
-        key,
-        worker,
-    )
+    let token_pipeline = build_token_pipeline(analyzer)?;
+    match index_dir {
+        Some(index_dir) => {
+            Index::new_on_disk(index_dir, schema, &tokenizer, token_pipeline, key, worker)
+        }
+        None => Index::new(schema, &tokenizer, token_pipeline, key, worker),
+    }
 }
 
 fn stop_words(language: Language) -> anyhow::Result<StopWordFilter> {
@@ -357,6 +370,7 @@ pub(crate) fn new(
     memory: mpsc::Sender<Memory>,
     commit_interval: Duration,
     commit_threshold: usize,
+    index_dir: Option<PathBuf>,
 ) -> mpsc::Sender<FtsIndex> {
     let (tx, mut rx) = mpsc::channel::<FtsIndex>(perf::channel_size().into());
     tokio::spawn(async move {
@@ -369,7 +383,15 @@ pub(crate) fn new(
             memory,
             commit_interval,
             commit_threshold,
-            move |key, worker| new_index(index.analyzer, index.positions, key, worker),
+            move |key, worker| {
+                new_index(
+                    index.analyzer,
+                    index.positions,
+                    index_dir.as_deref(),
+                    key,
+                    worker,
+                )
+            },
         )
         .await;
 
@@ -509,6 +531,7 @@ mod tests {
             memory,
             TEST_COMMIT_INTERVAL,
             TEST_COMMIT_THRESHOLD,
+            None,
         )
     }
 
@@ -568,6 +591,28 @@ mod tests {
 
     async fn segment_count(sender: &mpsc::Sender<FtsIndex>) -> usize {
         sender.stats(make_index_key()).await.unwrap().segment_count
+    }
+
+    fn make_sender_on_disk(
+        table: Arc<RwLock<MockTableSearch>>,
+        index_dir: &Path,
+    ) -> mpsc::Sender<FtsIndex> {
+        new(
+            make_configuration(),
+            table,
+            worker::new(),
+            make_memory_actor(Allocate::Can),
+            TEST_COMMIT_INTERVAL,
+            TEST_COMMIT_THRESHOLD,
+            Some(index_dir.into()),
+        )
+    }
+
+    fn entries(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
     }
 
     #[rstest]
@@ -749,6 +794,7 @@ mod tests {
             memory,
             TEST_COMMIT_INTERVAL,
             TEST_COMMIT_THRESHOLD,
+            None,
         );
 
         add_doc(&sender, 1, "should not be indexed").await;
@@ -771,6 +817,7 @@ mod tests {
             memory,
             Duration::from_secs(3600),
             TEST_COMMIT_THRESHOLD,
+            None,
         );
         let (tx, mut rx) = mpsc::channel(1);
 
@@ -1517,5 +1564,57 @@ mod tests {
                 PrimaryKey::from(vec![CqlValue::BigInt(2)]),
             ]
         );
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn index_on_disk_serves_search() {
+        let index_dir = tempfile::tempdir().unwrap();
+        let table = make_table_with_keys();
+        let sender = make_sender_on_disk(table, index_dir.path());
+
+        add_doc(&sender, 1, "the quick brown fox").await;
+        add_doc(&sender, 2, "lazy dog sleeps").await;
+
+        let (keys, _) = sender
+            .search(
+                make_index_key(),
+                "fox".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(keys, vec![PrimaryKey::from(vec![CqlValue::BigInt(1)])]);
+        // The index has its own subdirectory, which holds the postings of its segments.
+        let subdirs = entries(index_dir.path());
+        assert_eq!(subdirs.len(), 1);
+        let files = entries(&subdirs[0]);
+        assert!(
+            files
+                .iter()
+                .any(|file| file.extension().is_some_and(|extension| extension == "idx")),
+            "{files:?}"
+        );
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn dropped_index_on_disk_removes_its_subdirectory() {
+        let index_dir = tempfile::tempdir().unwrap();
+        let table = make_table_with_keys();
+        let sender = make_sender_on_disk(table, index_dir.path());
+        add_doc(&sender, 1, "the quick brown fox").await;
+        let subdir = entries(index_dir.path()).remove(0);
+
+        drop(sender);
+
+        // Wait until the index is dropped; a subdirectory left behind fails by the timeout.
+        while subdir.exists() {
+            tokio::time::sleep(TEST_COMMIT_INTERVAL).await;
+        }
+        assert_eq!(entries(index_dir.path()), Vec::<PathBuf>::new());
     }
 }

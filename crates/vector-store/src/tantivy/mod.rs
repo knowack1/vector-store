@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
+mod disk_directory;
 mod memory_directory;
 
 use std::collections::BTreeMap;
 use std::collections::btree_map;
 use std::mem;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -38,6 +40,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tracing::error;
+use tracing::info;
 
 use crate::AsyncInProgress;
 use crate::IndexKey;
@@ -386,8 +389,26 @@ impl Index {
         )
     }
 
+    /// Creates an index stored in a new subdirectory of `root`, removed when the index is
+    /// dropped.
+    pub(crate) fn new_on_disk(
+        root: &Path,
+        schema: Schema,
+        tokenizer_name: &str,
+        tokenizer: TextAnalyzer,
+        key: &IndexKey,
+        worker: async_channel::Sender<Worker>,
+    ) -> anyhow::Result<Self> {
+        let directory = disk_directory::DiskDirectory::create_in(root)?;
+        info!(
+            "tantivy: index {key} stored on disk in {}",
+            directory.path().display()
+        );
+        Self::with_directory(directory, schema, tokenizer_name, tokenizer, key, worker)
+    }
+
     fn with_directory(
-        directory: memory_directory::MemoryDirectory,
+        directory: impl Into<Box<dyn Directory>>,
         schema: Schema,
         tokenizer_name: &str,
         tokenizer: TextAnalyzer,

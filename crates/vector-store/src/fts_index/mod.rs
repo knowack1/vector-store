@@ -14,12 +14,14 @@ pub(crate) use actor::FtsIndex;
 pub(crate) use actor::FtsIndexExt;
 pub(crate) use factory::FtsIndexConfiguration;
 pub(crate) use factory::FtsIndexFactory;
+use std::path::PathBuf;
 use tantivy::TantivyIndexFactory;
 use tokio::sync::mpsc;
 
 pub(crate) fn new_fts_index_factory_tantivy(
     worker: async_channel::Sender<Worker>,
     memory: mpsc::Sender<Memory>,
+    index_dir: Option<PathBuf>,
 ) -> Box<dyn FtsIndexFactory + Send + Sync> {
-    Box::new(TantivyIndexFactory::new(worker, memory))
+    Box::new(TantivyIndexFactory::new(worker, memory, index_dir))
 }

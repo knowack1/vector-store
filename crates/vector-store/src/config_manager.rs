@@ -16,9 +16,11 @@ use secrecy::ExposeSecret;
 use std::net::SocketAddr;
 use std::net::ToSocketAddrs;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
+use uuid::Uuid;
 
 const DEFAULT_TLS_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const TLS_FILE_CHECK_INTERVAL_ENV: &str = "VECTOR_STORE_TLS_FILE_CHECK_INTERVAL";
@@ -578,7 +580,26 @@ pub async fn load_config(env: impl Fn(&str) -> anyhow::Result<String>) -> anyhow
         }
     }
 
+    if let Ok(fts_index_dir) = env("VECTOR_STORE_FTS_INDEX_DIR") {
+        config.fts_index_dir = Some(writable_dir(&fts_index_dir).await.map_err(|err| {
+            anyhow!("Unable to use VECTOR_STORE_FTS_INDEX_DIR env ({fts_index_dir}): {err}")
+        })?);
+    }
+
     Ok(config)
+}
+
+/// Creates the directory if it is missing and checks that a subdirectory can be created in it.
+async fn writable_dir(path: &str) -> anyhow::Result<PathBuf> {
+    if path.is_empty() {
+        bail!("empty path");
+    }
+    let dir = PathBuf::from(path);
+    tokio::fs::create_dir_all(&dir).await?;
+    let probe = dir.join(format!(".probe-{}", Uuid::new_v4()));
+    tokio::fs::create_dir(&probe).await?;
+    tokio::fs::remove_dir(&probe).await?;
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -975,6 +996,37 @@ mod tests {
         assert_eq!(
             tls_file_check_interval(&env),
             DEFAULT_TLS_FILE_CHECK_INTERVAL
+        );
+    }
+
+    #[tokio::test]
+    async fn load_config_fts_index_dir_creates_missing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("fts");
+        let env = mock_env(HashMap::from([(
+            "VECTOR_STORE_FTS_INDEX_DIR",
+            dir.to_str().unwrap().into(),
+        )]));
+
+        let config = load_config(env).await.unwrap();
+
+        assert_eq!(config.fts_index_dir, Some(dir.clone()));
+        // The directory exists and the probe is gone.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn load_config_fts_index_dir_not_a_directory_errors() {
+        let file = NamedTempFile::new().unwrap();
+        let env = mock_env(HashMap::from([("VECTOR_STORE_FTS_INDEX_DIR", path(&file))]));
+
+        let result = load_config(env).await;
+
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Unable to use VECTOR_STORE_FTS_INDEX_DIR")
         );
     }
 }

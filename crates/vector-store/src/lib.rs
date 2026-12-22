@@ -246,6 +246,7 @@ pub struct Config {
     pub tls_key_path: Option<std::path::PathBuf>,
     pub mtls_addr: SocketAddr,
     pub mtls_ca_cert_path: Option<std::path::PathBuf>,
+    pub fts_index_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -281,6 +282,7 @@ impl Default for Config {
             cdc_fine_sleep_interval: None,
             monitor_indexes_interval: None,
             engine_status_update_interval: None,
+            fts_index_dir: None,
         }
     }
 }
@@ -1017,6 +1019,7 @@ pub async fn run(
     let config_rx = config_receivers.config.clone();
     let opensearch_addr = config_rx.borrow().opensearch_addr.clone();
     let diskann_backend = config_rx.borrow().diskann_backend;
+    let fts_index_dir = config_rx.borrow().fts_index_dir.clone();
 
     let internals = internals::new(db_driver.clone());
     let memory = memory::new(internals.clone(), config_rx.clone());
@@ -1045,8 +1048,12 @@ pub async fn run(
 
     let index_engine_version = vs_index_factory.index_engine_version();
     let indexes = Arc::new(RwLock::new(Indexes::new()));
+    match &fts_index_dir {
+        Some(dir) => tracing::info!("Storing full-text indexes on disk in {}", dir.display()),
+        None => tracing::info!("Storing full-text indexes in memory"),
+    }
     let fts_index_factory =
-        fts_index::new_fts_index_factory_tantivy(worker.clone(), memory.clone());
+        fts_index::new_fts_index_factory_tantivy(worker.clone(), memory.clone(), fts_index_dir);
     let pattern_index_factory = pattern_index::new_factory_tantivy(worker, memory);
     let engine = engine::new(
         db_actor,

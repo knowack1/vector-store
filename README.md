@@ -40,6 +40,7 @@ service supports also `.env` files.
 | `VECTOR_STORE_DISKANN_ALPHA`               | DiskANN parameter that controls the trade-off between index quality and build time. | (DiskANN default)                    |
 | `VECTOR_STORE_DISKANN_MAX_POINTS`          | Maximum number of vectors a single DiskANN partition index can hold. | `1M (1_000_000)`                    |
 | `VECTOR_STORE_ALTER_INDEX_SIMULATOR`       | Enable simulator for missing `ALTER INDEX`. When enable indexes aren't deleted and their version is not checked.                                                                     | `false`                  |
+| `VECTOR_STORE_FTS_INDEX_DIR`               | A directory to store full-text indexes in, created if missing. Each index gets its own subdirectory, removed with the index. Indexes are still rebuilt from the base table at startup. | (unset: in memory)       |
 
 ### Duration values
 
